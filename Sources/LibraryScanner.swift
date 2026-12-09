@@ -1,0 +1,164 @@
+import Foundation
+import Photos
+import CryptoKit
+import UIKit
+
+// Stream original resources so large videos do not have to fit in memory.
+private final class HashAccumulator: @unchecked Sendable {
+    private let lock = NSLock()
+    private var hash = SHA256()
+    private var count: Int64 = 0
+    func append(_ data: Data) {
+        lock.lock()
+        defer { lock.unlock() }
+        hash.update(data: data)
+        count += Int64(data.count)
+    }
+    func finish() -> (String, Int64) {
+        lock.lock()
+        defer { lock.unlock() }
+        return (hash.finalize().map { String(format: "%02x", $0) }.joined(), count)
+    }
+}
+
+enum Fingerprints {
+    static func exact(_ asset: PHAsset, cloud: Bool) async throws -> (String, Int64)? {
+        let resources = PHAssetResource.assetResources(for: asset)
+        guard !resources.isEmpty else { return nil }
+        var hashes = [String]()
+        var total: Int64 = 0
+        for resource in resources {
+            try Task.checkCancellation()
+            let options = PHAssetResourceRequestOptions()
+            options.isNetworkAccessAllowed = cloud
+            let accumulator = HashAccumulator()
+            let part: (String, Int64)? = await withCheckedContinuation { continuation in
+                PHAssetResourceManager.default().requestData(
+                    for: resource, options: options,
+                    dataReceivedHandler: { accumulator.append($0) },
+                    completionHandler: { error in
+                        continuation.resume(returning: error == nil ? accumulator.finish() : nil)
+                    })
+            }
+            // Never treat a partially accessible asset as an exact duplicate.
+            guard let (digest, count) = part, count > 0 else { return nil }
+            hashes.append("\(resource.type.rawValue):\(digest)")
+            total += count
+        }
+        let signature = hashes.sorted().joined(separator: "|")
+        return (SHA256.hash(data: Data(signature.utf8)).map { String(format: "%02x", $0) }.joined(), total)
+    }
+
+    static func visual(_ asset: PHAsset, cloud: Bool) -> UInt64? {
+        let options = PHImageRequestOptions()
+        options.isSynchronous = true
+        options.isNetworkAccessAllowed = cloud
+        options.deliveryMode = .highQualityFormat
+        options.resizeMode = .exact
+        options.version = .current
+        var thumbnail: UIImage?
+        PHImageManager.default().requestImage(for: asset, targetSize: CGSize(width: 128, height: 128),
+            contentMode: .aspectFit, options: options) { image, info in
+                if (info?[PHImageResultIsDegradedKey] as? Bool) != true {
+                    thumbnail = image
+                }
+            }
+        guard let thumbnail else { return nil }
+        // Render UIImage orientation before calculating a 64-bit difference hash.
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        format.opaque = true
+        let rendered = UIGraphicsImageRenderer(size: CGSize(width: 9, height: 8), format: format)
+            .image { context in
+                UIColor.white.setFill()
+                context.fill(CGRect(x: 0, y: 0, width: 9, height: 8))
+                thumbnail.draw(in: CGRect(x: 0, y: 0, width: 9, height: 8))
+            }
+        guard let cgImage = rendered.cgImage else { return nil }
+        var pixels = [UInt8](repeating: 0, count: 72)
+        let valid = pixels.withUnsafeMutableBytes { buffer -> Bool in
+            guard let context = CGContext(data: buffer.baseAddress, width: 9, height: 8,
+                bitsPerComponent: 8, bytesPerRow: 9, space: CGColorSpaceCreateDeviceGray(),
+                bitmapInfo: CGImageAlphaInfo.none.rawValue) else { return false }
+            context.draw(cgImage, in: CGRect(x: 0, y: 0, width: 9, height: 8))
+            return true
+        }
+        guard valid else { return nil }
+        var hash: UInt64 = 0
+        for y in 0..<8 {
+            for x in 0..<8 {
+                hash <<= 1
+                if pixels[y * 9 + x] > pixels[y * 9 + x + 1] { hash |= 1 }
+            }
+        }
+        return hash
+    }
+}
+
+actor LibraryScanner {
+    private var paused = false
+    private let cacheURL: URL? = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)
+        .first?.appendingPathComponent("duplicate-fingerprints-v1.json")
+
+    func setPaused(_ value: Bool) { paused = value }
+
+    func scan(options: ScanOptions,
+              progress: @escaping @Sendable (ScanProgress) async -> Void) async throws -> ScanResult {
+        paused = false
+        let fetchOptions = PHFetchOptions()
+        fetchOptions.predicate = NSPredicate(format: "mediaType == %d OR mediaType == %d",
+            PHAssetMediaType.image.rawValue, PHAssetMediaType.video.rawValue)
+        let assets = PHAsset.fetchAssets(with: fetchOptions)
+        var state = ScanProgress(total: assets.count, stage: "Scanning photos and videos")
+        var cache = [String: MediaItem]()
+        if let url = cacheURL, let data = try? Data(contentsOf: url),
+           let decoded = try? JSONDecoder().decode([String: MediaItem].self, from: data) {
+            cache = decoded
+        }
+        var current = [MediaItem]()
+        defer {
+            if let url = cacheURL, let data = try? JSONEncoder().encode(cache) {
+                try? data.write(to: url, options: .atomic)
+            }
+        }
+        await progress(state)
+        for index in 0..<assets.count {
+            try Task.checkCancellation()
+            while paused {
+                try await Task.sleep(nanoseconds: 200_000_000)
+            }
+            let asset = assets.object(at: index)
+            var item = MediaItem(asset: asset)
+            if let old = cache[item.id], item.matches(old) {
+                item.exact = old.exact
+                item.bytes = old.bytes
+                item.visual = old.visual
+            }
+            if item.exact == nil, let (digest, bytes) = try await Fingerprints.exact(asset, cloud: options.allowCloud) {
+                item.exact = digest
+                item.bytes = bytes
+            }
+            if options.includeSimilar && !item.video && !item.live && item.visual == nil {
+                item.visual = autoreleasepool { Fingerprints.visual(asset, cloud: options.allowCloud) }
+            }
+            if item.exact == nil || (options.includeSimilar && !item.video && !item.live && item.visual == nil) {
+                state.unavailable += 1
+            }
+            cache[item.id] = item
+            current.append(item)
+            state.completed = index + 1
+            if index % 10 == 0 || state.completed == state.total { await progress(state) }
+            if index % 100 == 0, let url = cacheURL, let data = try? JSONEncoder().encode(cache) {
+                try? data.write(to: url, options: .atomic)
+            }
+        }
+        cache = Dictionary(uniqueKeysWithValues: current.map { ($0.id, $0) })
+        try Task.checkCancellation()
+        state.stage = "Grouping duplicates"
+        await progress(state)
+        let groups = try DuplicateMatcher.groups(current, options: options)
+        state.stage = "Scan complete"
+        await progress(state)
+        return ScanResult(groups: groups, progress: state)
+    }
+}

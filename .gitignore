@@ -1,0 +1,6 @@
+DerivedData/
+.build/
+*.xcuserstate
+xcuserdata/
+DuplicateCleaner.xcodeproj/
+.DS_Store
