@@ -1,0 +1,38 @@
+name: iPhone IPA
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  package:
+    runs-on: macos-15
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install XcodeGen
+        run: brew install xcodegen
+      - name: Generate project
+        run: xcodegen generate
+      - name: Build for physical iPhone
+        run: |
+          xcodebuild -project DuplicateCleaner.xcodeproj -scheme DuplicateCleaner -configuration Release -sdk iphoneos -destination 'generic/platform=iOS' -derivedDataPath "$RUNNER_TEMP/duplicate-cleaner-build" CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO build
+      - name: Package unsigned IPA
+        run: |
+          set -euo pipefail
+          APP="$RUNNER_TEMP/duplicate-cleaner-build/Build/Products/Release-iphoneos/DuplicateCleaner.app"
+          test -f "$APP/DuplicateCleaner"
+          mkdir -p "$RUNNER_TEMP/ipa/Payload"
+          ditto "$APP" "$RUNNER_TEMP/ipa/Payload/DuplicateCleaner.app"
+          cd "$RUNNER_TEMP/ipa"
+          /usr/bin/zip -qry "$GITHUB_WORKSPACE/DuplicateCleaner-unsigned.ipa" Payload
+          shasum -a 256 "$GITHUB_WORKSPACE/DuplicateCleaner-unsigned.ipa" > "$GITHUB_WORKSPACE/DuplicateCleaner-unsigned.ipa.sha256"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: DuplicateCleaner-iPhone-unsigned
+          path: |
+            DuplicateCleaner-unsigned.ipa
+            DuplicateCleaner-unsigned.ipa.sha256
+          if-no-files-found: error
+          retention-days: 14
