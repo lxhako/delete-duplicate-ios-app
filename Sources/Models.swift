@@ -13,7 +13,14 @@ enum Similarity: String, CaseIterable, Identifiable {
     }
 }
 
+enum ScanScope: String, CaseIterable, Identifiable, Codable {
+    case all = "All media", photos = "Photos only", videos = "Videos only"
+    var id: String { rawValue }
+}
+
 struct ScanOptions {
+    var scope: ScanScope = .all
+    var includeSimilarVideos = true
     var similarity: Similarity = .strict
     var includeSimilar = true
     var allowCloud = false
@@ -33,6 +40,7 @@ struct MediaItem: Identifiable, Codable, Equatable {
     var bytes: Int64?
     var visual: UInt64?
     var visualDetail: Data?
+    var videoFrames: [Data]?
 
     init(id: String, favorite: Bool = false, exact: String? = nil, visual: UInt64? = nil, visualDetail: Data? = nil) {
         self.id = id
@@ -79,7 +87,7 @@ struct MediaItem: Identifiable, Codable, Equatable {
 }
 
 struct DuplicateGroup: Identifiable {
-    enum Kind: String { case exact = "Exact", similar = "Similar photo" }
+    enum Kind: String { case exact = "Exact", similar = "Similar photo", similarVideo = "Similar video" }
     let kind: Kind
     let items: [MediaItem]
     var keeperID: String? = nil
@@ -99,7 +107,7 @@ struct DuplicateGroup: Identifiable {
             switch mode {
             case .exact: return false
             case .highConfidence: return DuplicateMatcher.highConfidence(keeper, item)
-            case .allSimilar: return true
+            case .allSimilar: return kind != .similarVideo
             }
         }
     }
@@ -110,6 +118,9 @@ struct ScanProgress {
     var total = 0
     var unavailable = 0
     var stage = "Preparing library"
+    var photos = 0
+    var videos = 0
+    var elapsed: Double = 0
 }
 
 struct ScanResult {
@@ -198,6 +209,16 @@ enum DuplicateMatcher {
         return detailMatches(da, db, mode: mode)
     }
 
+    static func videoMatches(_ a: MediaItem, _ b: MediaItem, mode: Similarity) -> Bool {
+        guard a.video, b.video, a.duration.isFinite, b.duration.isFinite,
+              a.duration > 0, b.duration > 0,
+              abs(a.duration - b.duration) <= min(0.5, max(0.15, max(a.duration,b.duration) * 0.01)),
+              a.aspect > 0, b.aspect > 0, abs(log(a.aspect / b.aspect)) <= 0.04,
+              let x = a.videoFrames, let y = b.videoFrames,
+              x.count == 7, y.count == 7 else { return false }
+        return zip(x,y).allSatisfy { detailMatches($0.0, $0.1, mode: mode) }
+    }
+
     static func groups(_ items: [MediaItem], options: ScanOptions) throws -> [DuplicateGroup] {
         var exactBuckets = [String: [MediaItem]]()
         for item in items {
@@ -248,8 +269,30 @@ enum DuplicateMatcher {
                 }
             }
         }
+        if options.includeSimilarVideos {
+            let videos = items.filter { $0.video && !used.contains($0.id) && $0.videoFrames?.count == 7 }
+                .sorted { $0.duration < $1.duration }
+            for i in videos.indices {
+                try Task.checkCancellation()
+                let first = videos[i]
+                guard !used.contains(first.id) else { continue }
+                var members = [first]
+                for j in (i + 1)..<videos.count {
+                    let other = videos[j]
+                    if other.duration - first.duration > 0.5 { break }
+                    guard !used.contains(other.id),
+                          members.allSatisfy({ videoMatches($0, other, mode: options.similarity) }) else { continue }
+                    members.append(other)
+                    used.insert(other.id)
+                }
+                if members.count > 1 {
+                    used.insert(first.id)
+                    result.append(DuplicateGroup(kind: .similarVideo, items: members.sorted(by: MediaItem.preferred)))
+                }
+            }
+        }
         return result.sorted {
-            if $0.kind != $1.kind { return $0.kind == .exact }
+            if $0.kind != $1.kind { return $0.kind == .exact || ($0.kind == .similar && $1.kind == .similarVideo) }
             if $0.items.count != $1.items.count { return $0.items.count > $1.items.count }
             return $0.id < $1.id
         }

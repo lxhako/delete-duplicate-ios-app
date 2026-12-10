@@ -1,5 +1,6 @@
 import SwiftUI
 import Photos
+import AVKit
 
 @main
 struct DuplicateCleanerApp: App {
@@ -20,6 +21,22 @@ final class CleanerModel: ObservableObject {
     @Published var deleting = false
     @Published var hasScanned = false
     @Published var message: String?
+    @Published var capacity: Int64?
+    @Published var available: Int64?
+    @Published var lastDeletedBytes: Int64 = 0
+    @Published var lastStorageChange: Int64?
+
+    func refreshStorage() {
+        let values = try? URL(fileURLWithPath: NSHomeDirectory()).resourceValues(forKeys: [.volumeTotalCapacityKey, .volumeAvailableCapacityKey])
+        capacity = values?.volumeTotalCapacity.map(Int64.init)
+        available = values?.volumeAvailableCapacity.map(Int64.init)
+    }
+
+    func clearCache() async {
+        guard !scanning, !deleting else { return }
+        do { try await scanner.clearCache(); groups = []; selected = []; hasScanned = false; message = "Fingerprint cache cleared." }
+        catch { message = error.localizedDescription }
+    }
     private let scanner = LibraryScanner()
     private var task: Task<Void, Never>?
 
@@ -92,7 +109,7 @@ final class CleanerModel: ObservableObject {
     }
 
     var selectedSimilarCount: Int {
-        groups.filter { $0.kind == .similar }.flatMap { $0.candidates }
+        groups.filter { $0.kind != .exact }.flatMap { $0.candidates }
             .filter { selected.contains($0.id) }.count
     }
 
@@ -110,7 +127,10 @@ final class CleanerModel: ObservableObject {
         guard !scanning, !deleting, !selected.isEmpty else { return }
         deleting = true
         defer { deleting = false }
+        refreshStorage()
+        let freeBefore = available
         let requested = selectedItems
+        let deletedSize = estimatedBytes
         guard Set(requested.map { $0.id }).isDisjoint(with: Set(groups.map { $0.keeper.id })) else {
             message = "A protected copy was selected. Clear selection and try again."
             return
@@ -136,6 +156,9 @@ final class CleanerModel: ObservableObject {
             try await PHPhotoLibrary.shared().performChanges {
                 PHAssetChangeRequest.deleteAssets(toDelete)
             }
+            lastDeletedBytes = deletedSize
+            refreshStorage()
+            if let before = freeBefore, let after = available { lastStorageChange = after - before }
             selected = []
             groups = []
             hasScanned = false
@@ -152,6 +175,9 @@ struct ContentView: View {
     @State private var showSelectAll = false
     @State private var showHighConfidence = false
     @State private var showAbout = false
+    @State private var showSettings = false
+    @AppStorage("appearance") private var appearance = "System"
+    @AppStorage("resultSort") private var sort = "Storage"
     @State private var showReview = false
     @State private var filter = "All"
     @Environment(\.scenePhase) private var scenePhase
@@ -163,13 +189,24 @@ struct ContentView: View {
     }
 
     private var visibleGroups: [DuplicateGroup] {
-        model.groups.filter { group in
+        let filtered = model.groups.filter { group in
             switch filter {
             case "Exact": return group.kind == .exact
             case "Similar": return group.kind == .similar
             case "Videos": return group.items[0].video
             default: return true
             }
+        }
+        return filtered.sorted { lhs, rhs in
+            switch sort {
+            case "Group size": if lhs.items.count != rhs.items.count { return lhs.items.count > rhs.items.count }
+            case "Newest": if lhs.keeper.created != rhs.keeper.created { return (lhs.keeper.created ?? .distantPast) > (rhs.keeper.created ?? .distantPast) }
+            default:
+                let x = lhs.candidates.reduce(Int64(0)) { $0 + ($1.bytes ?? 0) }
+                let y = rhs.candidates.reduce(Int64(0)) { $0 + ($1.bytes ?? 0) }
+                if x != y { return x > y }
+            }
+            return lhs.id < rhs.id
         }
     }
 
@@ -198,6 +235,22 @@ struct ContentView: View {
                         }
                     }.padding(.vertical, 10)
                 }
+                Section("Device storage") {
+                    if let total = model.capacity, let free = model.available, total > 0 {
+                        ProgressView(value: min(1, max(0, Double(total - free) / Double(total))))
+                        LabeledContent("Capacity", value: ByteCountFormatter.string(fromByteCount: total, countStyle: .file))
+                        LabeledContent("Available", value: ByteCountFormatter.string(fromByteCount: free, countStyle: .file))
+                    } else { Text("Storage information unavailable") }
+                    Button("Refresh storage") { model.refreshStorage() }
+                    if model.lastDeletedBytes > 0 {
+                        LabeledContent("Last deleted media estimate", value: ByteCountFormatter.string(fromByteCount: model.lastDeletedBytes, countStyle: .file))
+                    }
+                    if let change = model.lastStorageChange {
+                        LabeledContent("Immediate free-space change", value: ByteCountFormatter.string(fromByteCount: change, countStyle: .file))
+                    }
+                    Text("Device space can change independently of media deletion. Recently Deleted, iCloud and system caches affect actual recovery.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
                 if !model.canRead {
                     Section("Photo library access") {
                         Text("Allow Photos access to scan on this device. Nothing is uploaded by this app.")
@@ -219,8 +272,10 @@ struct ContentView: View {
                         }
                     }
                     Section("Scan settings") {
+                        Picker("Scan", selection: $model.options.scope) { ForEach(ScanScope.allCases) { Text($0.rawValue).tag($0) } }
                         Toggle("Find similar photos", isOn: $model.options.includeSimilar)
-                        if model.options.includeSimilar {
+                        Toggle("Find similar videos", isOn: $model.options.includeSimilarVideos)
+                        if model.options.includeSimilar || model.options.includeSimilarVideos {
                             Picker("Similarity", selection: $model.options.similarity) {
                                 ForEach(Similarity.allCases) { Text($0.rawValue).tag($0) }
                             }
@@ -234,6 +289,14 @@ struct ContentView: View {
                             ProgressView(value: Double(model.progress.completed), total: Double(max(1, model.progress.total)))
                             Text("\(model.progress.completed.formatted()) / \(model.progress.total.formatted())")
                                 .font(.headline.monospacedDigit())
+                            Text("\(model.progress.photos) photos · \(model.progress.videos) videos").font(.caption)
+                            if model.progress.elapsed > 0 {
+                                let speed = Double(model.progress.completed) / model.progress.elapsed
+                                Text(String(format: "%.1f files/s · %.0f s elapsed", speed, model.progress.elapsed)).font(.caption).monospacedDigit()
+                                if speed > 0 && model.progress.completed < model.progress.total {
+                                    Text(String(format: "Approx. %.0f min remaining (fingerprinting)", Double(model.progress.total - model.progress.completed) / speed / 60)).font(.caption)
+                                }
+                            }
                             Text(model.paused ? "Pause requested; current item may finish first." : model.progress.stage)
                             HStack {
                                 Button(model.paused ? "Resume" : "Pause") { model.togglePause() }
@@ -247,6 +310,9 @@ struct ContentView: View {
                         if model.progress.unavailable > 0 {
                             Text("\(model.progress.unavailable) items could not be fully fingerprinted. Some originals may be in iCloud.")
                                 .font(.footnote).foregroundStyle(.secondary)
+                        }
+                        if model.hasScanned {
+                            Text("\(model.progress.photos) photos · \(model.progress.videos) videos scanned").font(.footnote)
                         }
                         if model.hasScanned && model.groups.isEmpty {
                             Text("No duplicate groups found in this scan.")
@@ -275,7 +341,7 @@ struct ContentView: View {
                                 .font(.footnote).foregroundStyle(.secondary)
                         }
                         ForEach(visibleGroups) { group in
-                            Section(group.kind.rawValue + (group.keeper.video ? " video" : "")) {
+                            Section(group.kind.rawValue + (group.kind == .exact && group.keeper.video ? " video" : "")) {
                                 ForEach(group.orderedItems) { item in
                                     MediaRow(item: item, keeper: item.id == group.keeper.id,
                                         selected: model.selected.contains(item.id)) {
@@ -302,6 +368,9 @@ struct ContentView: View {
             .listStyle(.insetGrouped)
             .navigationTitle("Duplicate Cleaner")
             .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button { showSettings = true } label: { Image(systemName: "gearshape") }.accessibilityLabel("Settings")
+                }
                 ToolbarItem(placement: .topBarTrailing) {
                     Button { showAbout = true } label: {
                         Image(systemName: "info.circle").font(.title3)
@@ -309,6 +378,9 @@ struct ContentView: View {
                 }
             }
             .sheet(isPresented: $showAbout) { AboutView() }
+            .sheet(isPresented: $showSettings) { CleanerSettings(model: model, appearance: $appearance, sort: $sort) }
+            .preferredColorScheme(appearance == "Dark" ? .dark : appearance == "Light" ? .light : nil)
+            .task { model.refreshStorage() }
             .sheet(isPresented: $showReview) {
                 SelectionReview(groups: model.groups, selected: model.selected) {
                     showReview = false
@@ -361,7 +433,7 @@ struct ContentView: View {
                 Button("OK", role: .cancel) { model.message = nil }
             } message: { Text(model.message ?? "") }
             .onChange(of: scenePhase) { _, phase in
-                if phase == .active { model.authorization = PHPhotoLibrary.authorizationStatus(for: .readWrite) }
+                if phase == .active { model.authorization = PHPhotoLibrary.authorizationStatus(for: .readWrite); model.refreshStorage() }
             }
         }
     }
@@ -434,20 +506,35 @@ struct MediaPreview: View {
     let item: MediaItem
     @Environment(\.dismiss) private var dismiss
     @State private var image: UIImage?
+    @State private var player: AVPlayer?
     var body: some View {
         NavigationStack {
             ZStack {
                 Color.black.ignoresSafeArea()
-                if let image {
+                if let player {
+                    VideoPlayer(player: player)
+                } else if let image {
                     Image(uiImage: image).resizable().scaledToFit()
                 } else {
                     Text("Preview unavailable locally").foregroundStyle(.white)
                 }
             }
-            .navigationTitle(item.video ? "Video frame" : "Photo preview")
+            .navigationTitle(item.video ? "Video preview" : "Photo preview")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Close") { dismiss() } } }
-            .task { image = await loadImage(id: item.id, size: CGSize(width: 1600, height: 1600)) }
+            .task {
+                if item.video, let asset = PHAsset.fetchAssets(withLocalIdentifiers: [item.id], options: nil).firstObject {
+                    let options = PHVideoRequestOptions()
+                    options.isNetworkAccessAllowed = false
+                    let playable: AVPlayerItem? = await withCheckedContinuation { continuation in
+                        PHImageManager.default().requestPlayerItem(forVideo: asset, options: options) { value, _ in
+                            continuation.resume(returning: value)
+                        }
+                    }
+                    if let playable, !Task.isCancelled { player = AVPlayer(playerItem: playable) }
+                } else { image = await loadImage(id: item.id, size: CGSize(width: 1600, height: 1600)) }
+            }
+            .onDisappear { player?.pause(); player = nil }
         }
     }
 }
@@ -524,6 +611,59 @@ struct SelectionReview: View {
                 .navigationTitle("Review selection")
                 .navigationBarTitleDisplayMode(.inline)
                 .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done", action: close) } }
+        }
+    }
+}
+
+
+struct CleanerSettings: View {
+    @ObservedObject var model: CleanerModel
+    @Binding var appearance: String
+    @Binding var sort: String
+    @Environment(\.dismiss) private var dismiss
+    @State private var confirmCache = false
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section("Scanning") {
+                    Picker("Media", selection: $model.options.scope) {
+                        ForEach(ScanScope.allCases) { Text($0.rawValue).tag($0) }
+                    }
+                    Toggle("Similar photos", isOn: $model.options.includeSimilar)
+                    Toggle("Similar videos", isOn: $model.options.includeSimilarVideos)
+                    Picker("Similarity", selection: $model.options.similarity) {
+                        ForEach(Similarity.allCases) { Text($0.rawValue).tag($0) }
+                    }
+                    Toggle("Download iCloud originals", isOn: $model.options.allowCloud)
+                }.disabled(model.scanning || model.deleting)
+                Section("Display") {
+                    Picker("Appearance", selection: $appearance) {
+                        ForEach(["System","Light","Dark"], id: \.self) { Text($0) }
+                    }
+                    Picker("Sort groups", selection: $sort) {
+                        ForEach(["Storage","Group size","Newest"], id: \.self) { Text($0) }
+                    }
+                }
+                Section("Cache") {
+                    Button("Clear fingerprint cache", role: .destructive) { confirmCache = true }
+                        .disabled(model.scanning || model.deleting)
+                    Text("Does not delete photos. The next scan recalculates fingerprints.")
+                        .font(.footnote).foregroundStyle(.secondary)
+                }
+                Section("Video safety") {
+                    Text("Similar videos compare seven sampled frames and duration, not audio or every frame. Select each manually after playback.")
+                        .font(.footnote)
+                }
+                Section("Information") {
+                    NavigationLink("About Duplicate Cleaner") { AboutView() }
+                }
+            }.navigationTitle("Settings")
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } } }
+                .confirmationDialog("Clear fingerprint cache?", isPresented: $confirmCache) {
+                    Button("Clear cache", role: .destructive) { Task { await model.clearCache(); dismiss() } }
+                    Button("Cancel", role: .cancel) {}
+                }
         }
     }
 }
