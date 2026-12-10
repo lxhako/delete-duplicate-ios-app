@@ -34,6 +34,21 @@ struct MediaItem: Identifiable, Codable, Equatable {
     var visual: UInt64?
     var visualDetail: Data?
 
+    init(id: String, favorite: Bool = false, exact: String? = nil, visual: UInt64? = nil, visualDetail: Data? = nil) {
+        self.id = id
+        self.modified = nil
+        self.created = nil
+        self.width = 100
+        self.height = 100
+        self.duration = 0
+        self.favorite = favorite
+        self.video = false
+        self.live = false
+        self.exact = exact
+        self.visual = visual
+        self.visualDetail = visualDetail
+    }
+
     init(asset: PHAsset) {
         id = asset.localIdentifier
         modified = asset.modificationDate
@@ -67,9 +82,27 @@ struct DuplicateGroup: Identifiable {
     enum Kind: String { case exact = "Exact", similar = "Similar photo" }
     let kind: Kind
     let items: [MediaItem]
+    var keeperID: String? = nil
     var id: String { kind.rawValue + ":" + items[0].id }
-    var keeper: MediaItem { items[0] }
-    var candidates: [MediaItem] { Array(items.dropFirst()) }
+    var keeper: MediaItem { items.first { $0.id == keeperID } ?? items[0] }
+    var candidates: [MediaItem] { items.filter { $0.id != keeper.id } }
+    var orderedItems: [MediaItem] { [keeper] + candidates }
+
+    enum SelectionMode {
+        case exact, highConfidence, allSimilar
+    }
+
+    func eligible(_ mode: SelectionMode) -> [MediaItem] {
+        candidates.filter { item in
+            guard !item.favorite else { return false }
+            if kind == .exact { return true }
+            switch mode {
+            case .exact: return false
+            case .highConfidence: return DuplicateMatcher.highConfidence(keeper, item)
+            case .allSimilar: return true
+            }
+        }
+    }
 }
 
 struct ScanProgress {
@@ -89,9 +122,26 @@ enum DuplicateMatcher {
         (a ^ b).nonzeroBitCount
     }
 
-    static func smartSelection(_ groups: [DuplicateGroup]) -> Set<String> {
-        Set(groups.filter { $0.kind == .exact }
-            .flatMap { $0.candidates }.filter { !$0.favorite }.map { $0.id })
+    static func smartSelection(_ groups: [DuplicateGroup], mode: DuplicateGroup.SelectionMode = .exact) -> Set<String> {
+        let protected = Set(groups.map { $0.keeper.id })
+        return Set(groups.flatMap { $0.eligible(mode) }.map { $0.id }).subtracting(protected)
+    }
+
+    // A conservative heuristic, not proof of identical image content.
+    static func highConfidence(_ a: MediaItem, _ b: MediaItem) -> Bool {
+        guard !a.video, !b.video, !a.live, !b.live,
+              visuallyMatches(a, b, mode: .strict),
+              let ha = a.visual, let hb = b.visual, distance(ha, hb) <= 1,
+              let x = a.visualDetail, let y = b.visualDetail,
+              abs(log(a.aspect / b.aspect)) <= 0.015 else { return false }
+        var total = 0
+        var maximum = 0
+        for (left, right) in zip(x, y) {
+            let delta = abs(Int(left) - Int(right))
+            total += delta
+            maximum = max(maximum, delta)
+        }
+        return Double(total) / Double(detailBytes) <= 1.5 && maximum <= 16
     }
 
     // A hash hit is a candidate, never enough evidence on its own.

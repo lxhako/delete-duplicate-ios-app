@@ -69,8 +69,35 @@ final class CleanerModel: ObservableObject {
 
     func cancel() { task?.cancel() }
 
-    func smartSelect() {
-        selected = DuplicateMatcher.smartSelection(groups)
+    func smartSelect(_ mode: DuplicateGroup.SelectionMode = .highConfidence) {
+        guard !scanning, !deleting else { return }
+        selected = DuplicateMatcher.smartSelection(groups, mode: mode)
+    }
+
+    func selectGroup(_ group: DuplicateGroup) {
+        guard !scanning, !deleting,
+              let current = groups.first(where: { $0.id == group.id }) else { return }
+        let eligible = Set(current.eligible(.allSimilar).map { $0.id })
+        if eligible.isSubset(of: selected) { selected.subtract(eligible) }
+        else { selected.formUnion(eligible) }
+        selected.subtract(groups.map { $0.keeper.id })
+    }
+
+    func changeKeeper(groupID: String, itemID: String) {
+        guard !scanning, !deleting,
+              let index = groups.firstIndex(where: { $0.id == groupID }),
+              groups[index].items.contains(where: { $0.id == itemID }) else { return }
+        selected.subtract(groups[index].items.map { $0.id })
+        groups[index].keeperID = itemID
+    }
+
+    var selectedSimilarCount: Int {
+        groups.filter { $0.kind == .similar }.flatMap { $0.candidates }
+            .filter { selected.contains($0.id) }.count
+    }
+
+    var potentialBytes: Int64 {
+        candidates.filter { !$0.favorite }.reduce(0) { $0 + ($1.bytes ?? 0) }
     }
 
     func toggle(_ item: MediaItem) {
@@ -84,6 +111,10 @@ final class CleanerModel: ObservableObject {
         deleting = true
         defer { deleting = false }
         let requested = selectedItems
+        guard Set(requested.map { $0.id }).isDisjoint(with: Set(groups.map { $0.keeper.id })) else {
+            message = "A protected copy was selected. Clear selection and try again."
+            return
+        }
         let affected = groups.filter { group in group.candidates.contains { selected.contains($0.id) } }
         let keepers = affected.map { $0.keeper }
         let expected = requested + keepers
@@ -118,8 +149,19 @@ final class CleanerModel: ObservableObject {
 struct ContentView: View {
     @StateObject private var model = CleanerModel()
     @State private var showDelete = false
+    @State private var showSelectAll = false
+    @State private var showHighConfidence = false
+    @State private var showAbout = false
+    @State private var showReview = false
     @State private var filter = "All"
     @Environment(\.scenePhase) private var scenePhase
+    private func metric(_ title: String, value: String) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(value).font(.title2.bold().monospacedDigit())
+            Text(title).font(.caption).foregroundStyle(.secondary)
+        }.frame(maxWidth: .infinity, alignment: .leading)
+    }
+
     private var visibleGroups: [DuplicateGroup] {
         model.groups.filter { group in
             switch filter {
@@ -134,6 +176,28 @@ struct ContentView: View {
     var body: some View {
         NavigationStack {
             List {
+                Section {
+                    VStack(alignment: .leading, spacing: 12) {
+                        Image(systemName: "photo.stack")
+                            .font(.system(size: 32, weight: .medium))
+                            .foregroundStyle(Color.accentColor)
+                            .accessibilityHidden(true)
+                        Text("Make room for memories")
+                            .font(.title2.bold())
+                        Text("Find extra copies and keep the photos that matter.")
+                            .font(.subheadline).foregroundStyle(.secondary)
+                        if model.hasScanned {
+                            HStack(alignment: .top, spacing: 18) {
+                                metric("Groups", value: model.groups.count.formatted())
+                                metric("Extra copies", value: model.candidates.count.formatted())
+                            }
+                            Divider()
+                            metric("Potential savings", value: ByteCountFormatter.string(fromByteCount: model.potentialBytes, countStyle: .file))
+                            Text("Estimated original resource sizes; excludes favorites.")
+                                .font(.caption).foregroundStyle(.secondary)
+                        }
+                    }.padding(.vertical, 10)
+                }
                 if !model.canRead {
                     Section("Photo library access") {
                         Text("Allow Photos access to scan on this device. Nothing is uploaded by this app.")
@@ -194,19 +258,40 @@ struct ContentView: View {
                             Picker("Filter", selection: $filter) {
                                 ForEach(["All", "Exact", "Similar", "Videos"], id: \.self) { Text($0) }
                             }.pickerStyle(.segmented)
-                            Button("Smart Select exact duplicates") { model.smartSelect() }
-                            Text("Similar photos require individual selection after review.").font(.footnote).foregroundStyle(.secondary)
+                            Button { showHighConfidence = true } label: {
+                                Label("Smart Select", systemImage: "checkmark.circle.fill")
+                                    .font(.headline)
+                            }
+                            Button { model.smartSelect(.exact) } label: {
+                                Label("Select exact copies only", systemImage: "doc.on.doc")
+                            }
+                            Button { showSelectAll = true } label: {
+                                Label("Select all suggested copies", systemImage: "square.stack")
+                            }
+                            Text("Selection applies to all groups, even those hidden by the filter. Review visually matched copies before deleting.")
+                                .font(.footnote).foregroundStyle(.secondary)
                             Button("Clear selection") { model.selected = [] }
                             Text("Favorites are never automatically selected. One preferred copy per group is always protected.")
                                 .font(.footnote).foregroundStyle(.secondary)
                         }
                         ForEach(visibleGroups) { group in
                             Section(group.kind.rawValue + (group.keeper.video ? " video" : "")) {
-                                ForEach(group.items) { item in
+                                ForEach(group.orderedItems) { item in
                                     MediaRow(item: item, keeper: item.id == group.keeper.id,
                                         selected: model.selected.contains(item.id)) {
                                         model.toggle(item)
                                     }
+                                    if item.id != group.keeper.id {
+                                        Button("Keep this copy instead") {
+                                            model.changeKeeper(groupID: group.id, itemID: item.id)
+                                        }.font(.caption)
+                                    }
+                                }
+                                if !group.eligible(.allSimilar).isEmpty {
+                                    Button(Set(group.eligible(.allSimilar).map { $0.id }).isSubset(of: model.selected)
+                                           ? "Deselect group" : "Select extra copies in group") {
+                                        model.selectGroup(group)
+                                    }.font(.subheadline)
                                 }
                             }
                         }
@@ -214,7 +299,22 @@ struct ContentView: View {
                 }
             }
             .disabled(model.deleting)
+            .listStyle(.insetGrouped)
             .navigationTitle("Duplicate Cleaner")
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button { showAbout = true } label: {
+                        Image(systemName: "info.circle").font(.title3)
+                    }.accessibilityLabel("About Duplicate Cleaner")
+                }
+            }
+            .sheet(isPresented: $showAbout) { AboutView() }
+            .sheet(isPresented: $showReview) {
+                SelectionReview(groups: model.groups, selected: model.selected) {
+                    showReview = false
+                    // Show confirmation in the next presentation after the review closes.
+                }
+            }
             .safeAreaInset(edge: .bottom) {
                 if !model.selected.isEmpty {
                     VStack(spacing: 8) {
@@ -224,6 +324,12 @@ struct ContentView: View {
                             Text(ByteCountFormatter.string(fromByteCount: model.estimatedBytes, countStyle: .file))
                                 .font(.headline)
                         }
+                        if model.selectedSimilarCount > 0 {
+                            Text("\(model.selectedSimilarCount) visually matched items selected")
+                                .font(.caption).foregroundStyle(.orange)
+                        }
+                        Button("Review selected copies") { showReview = true }
+                            .buttonStyle(.bordered)
                         Text(model.unknownSizeCount > 0 ? "Estimated size; some sizes unavailable" : "Estimated original resource size")
                             .font(.caption).foregroundStyle(.secondary)
                         Button(role: .destructive) { showDelete = true } label: {
@@ -239,6 +345,18 @@ struct ContentView: View {
             } message: {
                 Text("Review your selection first. Photos will request system confirmation. Deleted items normally go to Recently Deleted and may sync across iCloud devices.")
             }
+            .confirmationDialog("Select high-confidence copies?", isPresented: $showHighConfidence, titleVisibility: .visible) {
+                Button("Select high-confidence copies") { model.smartSelect(.highConfidence) }
+                Button("Cancel", role: .cancel) {}
+            } message: {
+                Text("Selects exact copies and very close visual matches across the library. Review visual matches before deleting. Favorites and keepers are protected.")
+            }
+            .confirmationDialog("Select all suggested copies?", isPresented: $showSelectAll, titleVisibility: .visible) {
+                Button("Select all suggestions", role: .destructive) { model.smartSelect(.allSimilar) }
+                Button("Cancel", role: .cancel) {}
+            } message: {
+                Text("Includes lower-confidence matches. Different photos may be selected. Review every group before deletion. Favorites and keepers are protected.")
+            }
             .alert("Duplicate Cleaner", isPresented: Binding(get: { model.message != nil }, set: { if !$0 { model.message = nil } })) {
                 Button("OK", role: .cancel) { model.message = nil }
             } message: { Text(model.message ?? "") }
@@ -253,6 +371,7 @@ struct MediaRow: View {
     let item: MediaItem
     let keeper: Bool
     let selected: Bool
+    var readOnly = false
     let toggle: () -> Void
     @State private var image: UIImage?
     @State private var preview = false
@@ -279,7 +398,9 @@ struct MediaRow: View {
             }.font(.caption).foregroundStyle(.secondary)
             Spacer()
             if keeper { Image(systemName: "lock.fill").foregroundStyle(.green).accessibilityLabel("Protected keeper") }
-            else {
+            else if readOnly {
+                Image(systemName: "checkmark.circle.fill").foregroundStyle(Color.accentColor).accessibilityLabel("Selected for deletion")
+            } else {
                 Button(action: toggle) {
                     Image(systemName: selected ? "checkmark.circle.fill" : "circle")
                         .font(.title2).foregroundStyle(selected ? Color.accentColor : .secondary)
@@ -327,6 +448,82 @@ struct MediaPreview: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Close") { dismiss() } } }
             .task { image = await loadImage(id: item.id, size: CGSize(width: 1600, height: 1600)) }
+        }
+    }
+}
+
+
+struct AboutView: View {
+    @Environment(\.dismiss) private var dismiss
+    private var version: String {
+        Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "Unknown"
+    }
+    private var build: String {
+        Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "Unknown"
+    }
+    var body: some View {
+        NavigationStack {
+            List {
+                Section {
+                    VStack(spacing: 10) {
+                        Image(systemName: "photo.stack")
+                            .font(.system(size: 52, weight: .medium))
+                            .foregroundStyle(Color.accentColor)
+                            .accessibilityHidden(true)
+                        Text("Duplicate Cleaner").font(.title2.bold())
+                        Text("Version \(version) (\(build))")
+                            .font(.subheadline).foregroundStyle(.secondary)
+                    }.frame(maxWidth: .infinity).padding(.vertical, 20)
+                }
+                Section("App information") {
+                    LabeledContent("Version", value: version)
+                    LabeledContent("Build", value: build)
+                    LabeledContent("Developer", value: "Learmond Xhako")
+                }
+                Section("Privacy") {
+                    Label("Matching runs on your device", systemImage: "lock.shield")
+                    Text("No analytics or subscriptions. Optional iCloud downloads use Apple's Photos services.")
+                        .font(.footnote).foregroundStyle(.secondary)
+                }
+                Section("Matching and safety") {
+                    Text("Exact matches compare original resource hashes. High-confidence and similar matches use visual heuristics and can be wrong. Review before deleting. One keeper per group is protected.")
+                        .font(.subheadline)
+                }
+            }.listStyle(.insetGrouped)
+                .navigationTitle("About")
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(placement: .confirmationAction) {
+                        Button("Done") { dismiss() }.fontWeight(.semibold)
+                    }
+                }
+        }
+    }
+}
+
+struct SelectionReview: View {
+    let groups: [DuplicateGroup]
+    let selected: Set<String>
+    let close: () -> Void
+    var body: some View {
+        NavigationStack {
+            List {
+                Section {
+                    Text("Compare the protected copy with the selected copies. Close this review to change selections before deleting.")
+                        .font(.subheadline).foregroundStyle(.secondary)
+                }
+                ForEach(groups.filter { group in group.candidates.contains { selected.contains($0.id) } }) { group in
+                    Section(group.kind.rawValue) {
+                        MediaRow(item: group.keeper, keeper: true, selected: false, toggle: {})
+                        ForEach(group.candidates.filter { selected.contains($0.id) }) { item in
+                            MediaRow(item: item, keeper: false, selected: true, readOnly: true, toggle: {})
+                        }
+                    }
+                }
+            }.listStyle(.insetGrouped)
+                .navigationTitle("Review selection")
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done", action: close) } }
         }
     }
 }

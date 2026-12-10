@@ -22,7 +22,7 @@ Select the DuplicateCleaner scheme. For a physical iPhone, choose your Apple dev
 2. Choose a similarity level. iCloud original downloads are off by default.
 3. Scan. Pause and cancel take effect between assets; the current original download/hash may finish first. Keep the app in the foreground.
 4. Smart Select selects exact duplicates only and never automatically selects favorites. Every group has a protected keeper.
-5. Open previews and review similar photos manually. Similar suggestions must be selected individually after review.
+5. Open previews and review similar photos manually. Version 0.3.0 offers high-confidence Smart Select, exact-only selection and opt-in selection of all suggestions. All automatic modes exclude favorites and protected keepers. Users can change the keeper, which clears that group’s selection, and review selected copies before deleting. High-confidence matching uses a stricter RGB and hash threshold, not full pixel equality.
 6. Review the selected count and estimated storage, then approve deletion and the iOS confirmation. Deleted assets normally go to Recently Deleted and iCloud Photos may sync the deletion to other devices.
 
 ## Implementation and limitations
@@ -44,3 +44,7 @@ xcodebuild -scheme DuplicateCleaner -destination 'generic/platform=iOS Simulator
 ```
 
 Use Xcode's Product > Test with an installed simulator for the matcher unit tests. Physical-device permission, scan and deletion behavior must be tested separately.
+
+## Version information
+
+Tap the information button in the navigation bar to see the installed marketing version and build number from the application bundle. Version 0.3.0 keeps the existing fingerprint cache format.

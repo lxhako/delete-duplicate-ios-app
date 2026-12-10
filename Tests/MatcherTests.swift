@@ -51,6 +51,32 @@ final class MatcherTests: XCTestCase {
         XCTAssertFalse(DuplicateMatcher.detailMatches(Data(), Data(), mode: .strict))
     }
 
+    func testSelectionModesAndKeeperProtection() {
+        let rgb = Data(repeating: 100, count: DuplicateMatcher.detailBytes)
+        let close = Data(repeating: 101, count: DuplicateMatcher.detailBytes)
+        let weaker = Data(repeating: 103, count: DuplicateMatcher.detailBytes)
+        let keeper = MediaItem(id: "keep", visual: 0, visualDetail: rgb)
+        let good = MediaItem(id: "good", visual: 0, visualDetail: close)
+        let low = MediaItem(id: "low", visual: 0, visualDetail: weaker)
+        let favorite = MediaItem(id: "favorite", favorite: true, visual: 0, visualDetail: rgb)
+        var group = DuplicateGroup(kind: .similar, items: [keeper, good, low, favorite])
+        XCTAssertEqual(DuplicateMatcher.smartSelection([group], mode: .exact), [])
+        XCTAssertEqual(DuplicateMatcher.smartSelection([group], mode: .highConfidence), ["good"])
+        XCTAssertEqual(DuplicateMatcher.smartSelection([group], mode: .allSimilar), ["good", "low"])
+        group.keeperID = "good"
+        XCTAssertEqual(DuplicateMatcher.smartSelection([group], mode: .allSimilar), ["keep", "low"])
+        XCTAssertEqual(group.id, "Similar photo:keep")
+    }
+
+    func testExactSelectionProtectsFavorites() {
+        let group = DuplicateGroup(kind: .exact, items: [
+            MediaItem(id: "keeper", exact: "hash"),
+            MediaItem(id: "favorite", favorite: true, exact: "hash"),
+            MediaItem(id: "copy", exact: "hash")
+        ])
+        XCTAssertEqual(DuplicateMatcher.smartSelection([group], mode: .highConfidence), ["copy"])
+    }
+
     func testThresholdOrder() {
         XCTAssertLessThan(Similarity.strict.threshold, Similarity.normal.threshold)
         XCTAssertLessThan(Similarity.normal.threshold, Similarity.relaxed.threshold)
