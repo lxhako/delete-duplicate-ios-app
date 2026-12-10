@@ -77,6 +77,18 @@ final class MatcherTests: XCTestCase {
         XCTAssertEqual(DuplicateMatcher.smartSelection([group], mode: .highConfidence), ["copy"])
     }
 
+    func testSimilarVideoBulkSelection() {
+        let group = DuplicateGroup(kind: .similarVideo, items: [
+            MediaItem(id: "keeper"), MediaItem(id: "copy"), MediaItem(id: "favorite", favorite: true)
+        ])
+        XCTAssertEqual(DuplicateMatcher.smartSelection([group], mode: .allSimilar), ["copy"])
+        XCTAssertEqual(DuplicateMatcher.smartSelection([group], mode: .allSimilar, protectFavorites: false), ["copy", "favorite"])
+        XCTAssertEqual(DuplicateMatcher.smartSelection([group], mode: .exact), [])
+        XCTAssertEqual(DuplicateMatcher.frameCount(5), 7)
+        XCTAssertEqual(DuplicateMatcher.frameCount(60), 13)
+        XCTAssertEqual(DuplicateMatcher.frameCount(180), 25)
+    }
+
     func testThresholdOrder() {
         XCTAssertLessThan(Similarity.strict.threshold, Similarity.normal.threshold)
         XCTAssertLessThan(Similarity.normal.threshold, Similarity.relaxed.threshold)

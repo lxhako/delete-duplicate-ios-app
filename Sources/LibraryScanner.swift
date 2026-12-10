@@ -67,7 +67,9 @@ enum Fingerprints {
         generator.requestedTimeToleranceBefore = CMTime(seconds: 0.1, preferredTimescale: 600)
         generator.requestedTimeToleranceAfter = CMTime(seconds: 0.1, preferredTimescale: 600)
         var frames = [Data]()
-        for fraction in [0.05, 0.2, 0.35, 0.5, 0.65, 0.8, 0.95] {
+        let count = DuplicateMatcher.frameCount(asset.duration)
+        for index in 0..<count {
+            let fraction = 0.05 + 0.90 * Double(index) / Double(count - 1)
             try Task.checkCancellation()
             let time = CMTime(seconds: asset.duration * fraction, preferredTimescale: 600)
             guard let frame = try? await generator.image(at: time),
@@ -205,11 +207,11 @@ actor LibraryScanner {
                     item.visualDetail = detail
                 }
             }
-            if item.video && options.includeSimilarVideos && item.videoFrames?.count != 7 {
+            if item.video && options.includeSimilarVideos && item.videoFrames?.count != DuplicateMatcher.frameCount(item.duration) {
                 item.videoFrames = try await Fingerprints.video(asset, cloud: options.allowCloud)
             }
             if item.video { state.videos += 1 } else { state.photos += 1 }
-            if (item.video && options.includeSimilarVideos && item.videoFrames?.count != 7) || item.exact == nil || (options.includeSimilar && !item.video && !item.live &&
+            if (item.video && options.includeSimilarVideos && item.videoFrames?.count != DuplicateMatcher.frameCount(item.duration)) || item.exact == nil || (options.includeSimilar && !item.video && !item.live &&
                 (item.visual == nil || item.visualDetail?.count != DuplicateMatcher.detailBytes)) {
                 state.unavailable += 1
             }
@@ -218,7 +220,7 @@ actor LibraryScanner {
             state.completed = index + 1
             state.elapsed = Date().timeIntervalSince(started)
             if index % 10 == 0 || state.completed == state.total { await progress(state) }
-            if index % 1000 == 0, let url = cacheURL, let data = try? JSONEncoder().encode(cache) {
+            if index % 100 == 0, let url = cacheURL, let data = try? JSONEncoder().encode(cache) {
                 try? data.write(to: url, options: .atomic)
             }
         }

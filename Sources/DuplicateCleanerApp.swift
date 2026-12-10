@@ -1,6 +1,8 @@
 import SwiftUI
 import Photos
 import AVKit
+import UserNotifications
+import UIKit
 
 @main
 struct DuplicateCleanerApp: App {
@@ -12,7 +14,36 @@ struct DuplicateCleanerApp: App {
 @MainActor
 final class CleanerModel: ObservableObject {
     @Published var authorization = PHPhotoLibrary.authorizationStatus(for: .readWrite)
-    @Published var options = ScanOptions()
+    @Published var options = ScanOptions() {
+        didSet { if let data = try? JSONEncoder().encode(options) { UserDefaults.standard.set(data, forKey: "scanOptions") } }
+    }
+    @Published var protectFavorites = UserDefaults.standard.object(forKey: "protectFavorites") as? Bool ?? true {
+        didSet { UserDefaults.standard.set(protectFavorites, forKey: "protectFavorites"); if protectFavorites { selected.subtract(candidates.filter { $0.favorite }.map { $0.id }) } }
+    }
+    @Published var battery = UIDevice.current.batteryLevel
+    @Published var thermal = ProcessInfo.processInfo.thermalState
+    private var backgroundID: UIBackgroundTaskIdentifier = .invalid
+    private var resultURL: URL? { FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first?.appendingPathComponent("saved-results.json") }
+    init() {
+        UIDevice.current.isBatteryMonitoringEnabled = true
+        if let data = UserDefaults.standard.data(forKey: "scanOptions"), let saved = try? JSONDecoder().decode(ScanOptions.self, from: data) { options = saved }
+        if canRead, let url = resultURL, let data = try? Data(contentsOf: url), let saved = try? JSONDecoder().decode(ScanResult.self, from: data) {
+            groups = saved.groups.filter { !$0.items.isEmpty }; progress = saved.progress; hasScanned = true
+        }
+    }
+    func saveResults() {
+        guard let url = resultURL else { return }
+        do { try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true); try JSONEncoder().encode(ScanResult(groups: groups, progress: progress)).write(to: url, options: .atomic) }
+        catch { message = "Could not save scan results: \(error.localizedDescription)" }
+    }
+    func discardResults() { if let url = resultURL { try? FileManager.default.removeItem(at: url) } }
+    func endBackground() { if backgroundID != .invalid { UIApplication.shared.endBackgroundTask(backgroundID); backgroundID = .invalid } }
+    func refreshDevice() { battery = UIDevice.current.batteryLevel; thermal = ProcessInfo.processInfo.thermalState }
+    func notifyCompleted() async {
+        guard UserDefaults.standard.bool(forKey: "completionNotifications") else { return }
+        let content = UNMutableNotificationContent(); content.title = "Scan complete"; content.body = "\(groups.count) duplicate groups found."
+        try? await UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: UUID().uuidString, content: content, trigger: nil))
+    }
     @Published var progress = ScanProgress()
     @Published var groups = [DuplicateGroup]()
     @Published var selected = Set<String>()
@@ -34,7 +65,7 @@ final class CleanerModel: ObservableObject {
 
     func clearCache() async {
         guard !scanning, !deleting else { return }
-        do { try await scanner.clearCache(); groups = []; selected = []; hasScanned = false; message = "Fingerprint cache cleared." }
+        do { try await scanner.clearCache(); groups = []; selected = []; hasScanned = false; discardResults(); message = "Fingerprint cache cleared." }
         catch { message = error.localizedDescription }
     }
     private let scanner = LibraryScanner()
@@ -52,6 +83,7 @@ final class CleanerModel: ObservableObject {
 
     func start() {
         guard canRead, !scanning, !deleting else { return }
+        discardResults()
         groups = []
         selected = []
         progress = ScanProgress()
@@ -59,8 +91,13 @@ final class CleanerModel: ObservableObject {
         scanning = true
         paused = false
         let settings = options
+        if UserDefaults.standard.bool(forKey: "backgroundScanning") {
+            backgroundID = UIApplication.shared.beginBackgroundTask(withName: "Media scan") { [weak self] in
+                Task { @MainActor in self?.cancel(); self?.endBackground() }
+            }
+        }
         task = Task {
-            defer { scanning = false; paused = false; task = nil }
+            defer { scanning = false; paused = false; task = nil; endBackground() }
             do {
                 let result = try await scanner.scan(options: settings) { [weak self] update in
                     await MainActor.run { self?.progress = update }
@@ -69,6 +106,8 @@ final class CleanerModel: ObservableObject {
                 groups = result.groups
                 progress = result.progress
                 hasScanned = true
+                saveResults()
+                await notifyCompleted()
             } catch is CancellationError {
                 progress.stage = "Scan cancelled; cached fingerprints retained"
             } catch {
@@ -88,13 +127,13 @@ final class CleanerModel: ObservableObject {
 
     func smartSelect(_ mode: DuplicateGroup.SelectionMode = .highConfidence) {
         guard !scanning, !deleting else { return }
-        selected = DuplicateMatcher.smartSelection(groups, mode: mode)
+        selected = DuplicateMatcher.smartSelection(groups, mode: mode, protectFavorites: protectFavorites)
     }
 
     func selectGroup(_ group: DuplicateGroup) {
         guard !scanning, !deleting,
               let current = groups.first(where: { $0.id == group.id }) else { return }
-        let eligible = Set(current.eligible(.allSimilar).map { $0.id })
+        let eligible = Set(current.eligible(.allSimilar, protectFavorites: protectFavorites).map { $0.id })
         if eligible.isSubset(of: selected) { selected.subtract(eligible) }
         else { selected.formUnion(eligible) }
         selected.subtract(groups.map { $0.keeper.id })
@@ -106,6 +145,7 @@ final class CleanerModel: ObservableObject {
               groups[index].items.contains(where: { $0.id == itemID }) else { return }
         selected.subtract(groups[index].items.map { $0.id })
         groups[index].keeperID = itemID
+        saveResults()
     }
 
     var selectedSimilarCount: Int {
@@ -114,7 +154,7 @@ final class CleanerModel: ObservableObject {
     }
 
     var potentialBytes: Int64 {
-        candidates.filter { !$0.favorite }.reduce(0) { $0 + ($1.bytes ?? 0) }
+        candidates.filter { !protectFavorites || !$0.favorite }.reduce(0) { $0 + ($1.bytes ?? 0) }
     }
 
     func toggle(_ item: MediaItem) {
@@ -162,6 +202,10 @@ final class CleanerModel: ObservableObject {
             selected = []
             groups = []
             hasScanned = false
+            discardResults()
+            let defaults = UserDefaults.standard
+            defaults.set(defaults.integer(forKey: "deletedCount") + requested.count, forKey: "deletedCount")
+            defaults.set(defaults.double(forKey: "deletedBytes") + Double(deletedSize), forKey: "deletedBytes")
             message = "Deleted \(requested.count) items. Check Recently Deleted in Photos. Scan again to refresh results."
         } catch {
             message = "No deletion was confirmed: \(error.localizedDescription)"
@@ -177,6 +221,7 @@ struct ContentView: View {
     @State private var showAbout = false
     @State private var showSettings = false
     @AppStorage("appearance") private var appearance = "System"
+    @AppStorage("language") private var language = "system"
     @AppStorage("resultSort") private var sort = "Storage"
     @State private var showReview = false
     @State private var filter = "All"
@@ -192,7 +237,7 @@ struct ContentView: View {
         let filtered = model.groups.filter { group in
             switch filter {
             case "Exact": return group.kind == .exact
-            case "Similar": return group.kind == .similar
+            case "Similar": return group.kind != .exact
             case "Videos": return group.items[0].video
             default: return true
             }
@@ -244,6 +289,10 @@ struct ContentView: View {
                     Button("Refresh storage") { model.refreshStorage() }
                     if model.lastDeletedBytes > 0 {
                         LabeledContent("Last deleted media estimate", value: ByteCountFormatter.string(fromByteCount: model.lastDeletedBytes, countStyle: .file))
+                    }
+                    if model.hasScanned {
+                        LabeledContent("Photo duplicate estimate", value: ByteCountFormatter.string(fromByteCount: model.candidates.filter { !$0.video }.reduce(0) { $0 + ($1.bytes ?? 0) }, countStyle: .file))
+                        LabeledContent("Video duplicate estimate", value: ByteCountFormatter.string(fromByteCount: model.candidates.filter { $0.video }.reduce(0) { $0 + ($1.bytes ?? 0) }, countStyle: .file))
                     }
                     if let change = model.lastStorageChange {
                         LabeledContent("Immediate free-space change", value: ByteCountFormatter.string(fromByteCount: change, countStyle: .file))
@@ -337,7 +386,7 @@ struct ContentView: View {
                             Text("Selection applies to all groups, even those hidden by the filter. Review visually matched copies before deleting.")
                                 .font(.footnote).foregroundStyle(.secondary)
                             Button("Clear selection") { model.selected = [] }
-                            Text("Favorites are never automatically selected. One preferred copy per group is always protected.")
+                            Text(model.protectFavorites ? "Favorites are never automatically selected. One preferred copy per group is always protected." : "Favorites may be selected automatically. One preferred copy per group is always protected.")
                                 .font(.footnote).foregroundStyle(.secondary)
                         }
                         ForEach(visibleGroups) { group in
@@ -353,8 +402,8 @@ struct ContentView: View {
                                         }.font(.caption)
                                     }
                                 }
-                                if !group.eligible(.allSimilar).isEmpty {
-                                    Button(Set(group.eligible(.allSimilar).map { $0.id }).isSubset(of: model.selected)
+                                if !group.eligible(.allSimilar, protectFavorites: model.protectFavorites).isEmpty {
+                                    Button(Set(group.eligible(.allSimilar, protectFavorites: model.protectFavorites).map { $0.id }).isSubset(of: model.selected)
                                            ? "Deselect group" : "Select extra copies in group") {
                                         model.selectGroup(group)
                                     }.font(.subheadline)
@@ -379,8 +428,9 @@ struct ContentView: View {
             }
             .sheet(isPresented: $showAbout) { AboutView() }
             .sheet(isPresented: $showSettings) { CleanerSettings(model: model, appearance: $appearance, sort: $sort) }
+            .environment(\.locale, language == "system" ? .autoupdatingCurrent : Locale(identifier: language))
             .preferredColorScheme(appearance == "Dark" ? .dark : appearance == "Light" ? .light : nil)
-            .task { model.refreshStorage() }
+            .task { model.refreshStorage(); model.refreshDevice() }
             .sheet(isPresented: $showReview) {
                 SelectionReview(groups: model.groups, selected: model.selected) {
                     showReview = false
@@ -421,19 +471,19 @@ struct ContentView: View {
                 Button("Select high-confidence copies") { model.smartSelect(.highConfidence) }
                 Button("Cancel", role: .cancel) {}
             } message: {
-                Text("Selects exact copies and very close visual matches across the library. Review visual matches before deleting. Favorites and keepers are protected.")
+                Text("Selects exact copies and very close visual matches across the library. Review visual matches before deleting. Keepers are protected. Favorites follow your settings.")
             }
             .confirmationDialog("Select all suggested copies?", isPresented: $showSelectAll, titleVisibility: .visible) {
                 Button("Select all suggestions", role: .destructive) { model.smartSelect(.allSimilar) }
                 Button("Cancel", role: .cancel) {}
             } message: {
-                Text("Includes lower-confidence matches. Different photos may be selected. Review every group before deletion. Favorites and keepers are protected.")
+                Text("Includes lower-confidence matches. Different photos may be selected. Review every group before deletion. Keepers are protected. Favorites follow your settings.")
             }
             .alert("Duplicate Cleaner", isPresented: Binding(get: { model.message != nil }, set: { if !$0 { model.message = nil } })) {
                 Button("OK", role: .cancel) { model.message = nil }
             } message: { Text(model.message ?? "") }
             .onChange(of: scenePhase) { _, phase in
-                if phase == .active { model.authorization = PHPhotoLibrary.authorizationStatus(for: .readWrite); model.refreshStorage() }
+                if phase == .active { model.authorization = PHPhotoLibrary.authorizationStatus(for: .readWrite); model.refreshStorage(); model.refreshDevice() }
             }
         }
     }
@@ -622,20 +672,50 @@ struct CleanerSettings: View {
     @Binding var sort: String
     @Environment(\.dismiss) private var dismiss
     @State private var confirmCache = false
+    @AppStorage("language") private var language = "system"
+    @AppStorage("backgroundScanning") private var backgroundScanning = true
+    @AppStorage("completionNotifications") private var completionNotifications = false
+    @AppStorage("deletedCount") private var deletedCount = 0
+    @AppStorage("deletedBytes") private var deletedBytes = 0.0
+    private var thermalLabel: String {
+        switch model.thermal { case .nominal: return "Normal"; case .fair: return "Warm"; case .serious: return "High"; case .critical: return "Critical"; @unknown default: return "Unknown" }
+    }
     var body: some View {
         NavigationStack {
             Form {
-                Section("Scanning") {
-                    Picker("Media", selection: $model.options.scope) {
-                        ForEach(ScanScope.allCases) { Text($0.rawValue).tag($0) }
+                Section("General") {
+                    Picker("Language", selection: $language) {
+                        Text("Match System").tag("system")
+                        Text("English").tag("en")
+                        Text("Deutsch").tag("de")
                     }
-                    Toggle("Similar photos", isOn: $model.options.includeSimilar)
-                    Toggle("Similar videos", isOn: $model.options.includeSimilarVideos)
-                    Picker("Similarity", selection: $model.options.similarity) {
-                        ForEach(Similarity.allCases) { Text($0.rawValue).tag($0) }
-                    }
-                    Toggle("Download iCloud originals", isOn: $model.options.allowCloud)
-                }.disabled(model.scanning || model.deleting)
+                    Toggle("Scan completion notifications", isOn: $completionNotifications)
+                        .onChange(of: completionNotifications) { _, value in
+                            if value {
+                                Task {
+                                    let granted = (try? await UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound, .badge])) ?? false
+                                    if !granted { completionNotifications = false }
+                                }
+                            }
+                        }
+                }
+                Section("Background processing") {
+                    Toggle("Allow limited background scanning", isOn: $backgroundScanning)
+                        .disabled(model.scanning)
+                    Text("iOS may suspend or stop the scan. Restart Scan to reuse saved fingerprints. Continuous background processing is not guaranteed.")
+                        .font(.footnote).foregroundStyle(.secondary)
+                }
+                Section("Safety and device") {
+                    Toggle("Protect favorites in bulk selection", isOn: $model.protectFavorites)
+                        .disabled(model.deleting)
+                    if model.battery >= 0 { LabeledContent("Battery", value: "\(Int(model.battery * 100))%") }
+                    LabeledContent("Thermal state", value: thermalLabel)
+                    Button("Refresh device status") { model.refreshDevice() }
+                }
+                Section("Cleanup history") {
+                    LabeledContent("Items deleted", value: deletedCount.formatted())
+                    LabeledContent("Original resource estimate", value: ByteCountFormatter.string(fromByteCount: Int64(deletedBytes), countStyle: .file))
+                }
                 Section("Display") {
                     Picker("Appearance", selection: $appearance) {
                         ForEach(["System","Light","Dark"], id: \.self) { Text($0) }
@@ -651,7 +731,7 @@ struct CleanerSettings: View {
                         .font(.footnote).foregroundStyle(.secondary)
                 }
                 Section("Video safety") {
-                    Text("Similar videos compare seven sampled frames and duration, not audio or every frame. Select each manually after playback.")
+                    Text("Similar videos compare 7, 13 or 25 sampled frames and duration, not audio or every frame. Review playback before bulk deletion.")
                         .font(.footnote)
                 }
                 Section("Information") {

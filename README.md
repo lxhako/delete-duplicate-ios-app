@@ -52,3 +52,7 @@ Tap the information button in the navigation bar to see the installed marketing 
 ## Version 0.4.0
 
 Video matching compares seven sampled frames, aspect ratio and duration; it does not compare audio or all frames. Similar videos are excluded from automatic selection and must be reviewed and manually selected. Video previews use locally available media. Settings include scan scope, similarity, appearance, sorting and cache clearing. Storage is volume capacity and available capacity, with original-resource size estimates and immediate free-space change (not guaranteed attributable to deletion). Scoped scans preserve other cached assets.
+
+## Version 0.5.0
+
+Bulk selection now includes similar videos, with optional favorite protection and mandatory keeper protection. Adaptive video sampling (7/13/25 frames), saved results, persisted scan options, optional completion notifications, limited iOS background task grace period, cache checkpointing and cleanup totals. German localization is partial; English fallback. Background execution may be suspended; restart scan to reuse fingerprints. Audio matching is not implemented.

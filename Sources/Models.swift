@@ -1,7 +1,7 @@
 import Foundation
 import Photos
 
-enum Similarity: String, CaseIterable, Identifiable {
+enum Similarity: String, CaseIterable, Identifiable, Codable {
     case strict = "Strict", normal = "Normal", relaxed = "Relaxed"
     var id: String { rawValue }
     var threshold: Int {
@@ -18,7 +18,7 @@ enum ScanScope: String, CaseIterable, Identifiable, Codable {
     var id: String { rawValue }
 }
 
-struct ScanOptions {
+struct ScanOptions: Codable, Equatable {
     var scope: ScanScope = .all
     var includeSimilarVideos = true
     var similarity: Similarity = .strict
@@ -86,8 +86,8 @@ struct MediaItem: Identifiable, Codable, Equatable {
     }
 }
 
-struct DuplicateGroup: Identifiable {
-    enum Kind: String { case exact = "Exact", similar = "Similar photo", similarVideo = "Similar video" }
+struct DuplicateGroup: Identifiable, Codable {
+    enum Kind: String, Codable { case exact = "Exact", similar = "Similar photo", similarVideo = "Similar video" }
     let kind: Kind
     let items: [MediaItem]
     var keeperID: String? = nil
@@ -100,20 +100,20 @@ struct DuplicateGroup: Identifiable {
         case exact, highConfidence, allSimilar
     }
 
-    func eligible(_ mode: SelectionMode) -> [MediaItem] {
+    func eligible(_ mode: SelectionMode, protectFavorites: Bool = true) -> [MediaItem] {
         candidates.filter { item in
-            guard !item.favorite else { return false }
+            guard !protectFavorites || !item.favorite else { return false }
             if kind == .exact { return true }
             switch mode {
             case .exact: return false
             case .highConfidence: return DuplicateMatcher.highConfidence(keeper, item)
-            case .allSimilar: return kind != .similarVideo
+            case .allSimilar: return true
             }
         }
     }
 }
 
-struct ScanProgress {
+struct ScanProgress: Codable {
     var completed = 0
     var total = 0
     var unavailable = 0
@@ -123,7 +123,7 @@ struct ScanProgress {
     var elapsed: Double = 0
 }
 
-struct ScanResult {
+struct ScanResult: Codable {
     let groups: [DuplicateGroup]
     let progress: ScanProgress
 }
@@ -133,9 +133,9 @@ enum DuplicateMatcher {
         (a ^ b).nonzeroBitCount
     }
 
-    static func smartSelection(_ groups: [DuplicateGroup], mode: DuplicateGroup.SelectionMode = .exact) -> Set<String> {
+    static func smartSelection(_ groups: [DuplicateGroup], mode: DuplicateGroup.SelectionMode = .exact, protectFavorites: Bool = true) -> Set<String> {
         let protected = Set(groups.map { $0.keeper.id })
-        return Set(groups.flatMap { $0.eligible(mode) }.map { $0.id }).subtracting(protected)
+        return Set(groups.flatMap { $0.eligible(mode, protectFavorites: protectFavorites) }.map { $0.id }).subtracting(protected)
     }
 
     // A conservative heuristic, not proof of identical image content.
@@ -209,14 +209,24 @@ enum DuplicateMatcher {
         return detailMatches(da, db, mode: mode)
     }
 
+    static func frameCount(_ duration: Double) -> Int {
+        // Nested sampling tiers preserve comparable timestamps across duration boundaries.
+        if duration < 30 { return 7 }
+        if duration < 120 { return 13 }
+        return 25
+    }
+
     static func videoMatches(_ a: MediaItem, _ b: MediaItem, mode: Similarity) -> Bool {
         guard a.video, b.video, a.duration.isFinite, b.duration.isFinite,
               a.duration > 0, b.duration > 0,
               abs(a.duration - b.duration) <= min(0.5, max(0.15, max(a.duration,b.duration) * 0.01)),
               a.aspect > 0, b.aspect > 0, abs(log(a.aspect / b.aspect)) <= 0.04,
               let x = a.videoFrames, let y = b.videoFrames,
-              x.count == 7, y.count == 7 else { return false }
-        return zip(x,y).allSatisfy { detailMatches($0.0, $0.1, mode: mode) }
+              [7,13,25].contains(x.count), [7,13,25].contains(y.count) else { return false }
+        let n = min(x.count, y.count)
+        let stepX = (x.count - 1) / (n - 1)
+        let stepY = (y.count - 1) / (n - 1)
+        return (0..<n).allSatisfy { detailMatches(x[$0 * stepX], y[$0 * stepY], mode: mode) }
     }
 
     static func groups(_ items: [MediaItem], options: ScanOptions) throws -> [DuplicateGroup] {
@@ -270,7 +280,7 @@ enum DuplicateMatcher {
             }
         }
         if options.includeSimilarVideos {
-            let videos = items.filter { $0.video && !used.contains($0.id) && $0.videoFrames?.count == 7 }
+            let videos = items.filter { $0.video && !used.contains($0.id) && ($0.videoFrames?.count ?? 0) >= 7 }
                 .sorted { $0.duration < $1.duration }
             for i in videos.indices {
                 try Task.checkCancellation()
