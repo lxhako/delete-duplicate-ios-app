@@ -1,0 +1,53 @@
+name: Windows updater tests
+on:
+  push:
+    paths:
+      - update_manager.py
+      - .github/workflows/updater-test.yml
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Compile and test updater
+        shell: pwsh
+        run: |
+          python -m py_compile update_manager.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          @'
+          import hashlib
+          import json
+          import tempfile
+          from pathlib import Path
+          from unittest.mock import patch
+          import update_manager as u
+          with tempfile.TemporaryDirectory() as tmp:
+              p = Path(tmp)
+              data = b"test ipa"
+              (p / u.IPA).write_bytes(data)
+              (p / (u.IPA + ".sha256")).write_text(hashlib.sha256(data).hexdigest() + "  test.ipa")
+              assert u.verify(p) == p / u.IPA
+              (p / u.IPA).write_bytes(b"corrupted")
+              try:
+                  u.verify(p)
+              except ValueError:
+                  pass
+              else:
+                  raise AssertionError("Corrupted IPA accepted")
+          rows = [
+              dict(databaseId=4, number=4, conclusion="success", headBranch="main"),
+              dict(databaseId=8, number=8, conclusion="failure", headBranch="main"),
+              dict(databaseId=9, number=9, conclusion="success", headBranch="other"),
+              dict(databaseId=6, number=6, conclusion="success", headBranch="main"),
+          ]
+          with patch.object(u, "gh", return_value=json.dumps(rows)):
+              assert u.latest()["databaseId"] == 6
+          print("Updater checks passed")
+          '@ | python -
+          exit $LASTEXITCODE
