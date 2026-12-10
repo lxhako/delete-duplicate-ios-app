@@ -49,7 +49,7 @@ enum Fingerprints {
         return (SHA256.hash(data: Data(signature.utf8)).map { String(format: "%02x", $0) }.joined(), total)
     }
 
-    static func visual(_ asset: PHAsset, cloud: Bool) -> UInt64? {
+    static func visual(_ asset: PHAsset, cloud: Bool) -> (UInt64, Data)? {
         let options = PHImageRequestOptions()
         options.isSynchronous = true
         options.isNetworkAccessAllowed = cloud
@@ -68,11 +68,12 @@ enum Fingerprints {
         let format = UIGraphicsImageRendererFormat()
         format.scale = 1
         format.opaque = true
-        let rendered = UIGraphicsImageRenderer(size: CGSize(width: 9, height: 8), format: format)
+        let side = DuplicateMatcher.detailSide
+        let rendered = UIGraphicsImageRenderer(size: CGSize(width: CGFloat(side), height: CGFloat(side)), format: format)
             .image { context in
                 UIColor.white.setFill()
-                context.fill(CGRect(x: 0, y: 0, width: 9, height: 8))
-                thumbnail.draw(in: CGRect(x: 0, y: 0, width: 9, height: 8))
+                context.fill(CGRect(x: 0, y: 0, width: CGFloat(side), height: CGFloat(side)))
+                thumbnail.draw(in: CGRect(x: 0, y: 0, width: CGFloat(side), height: CGFloat(side)))
             }
         guard let cgImage = rendered.cgImage else { return nil }
         var pixels = [UInt8](repeating: 0, count: 72)
@@ -91,7 +92,23 @@ enum Fingerprints {
                 if pixels[y * 9 + x] > pixels[y * 9 + x + 1] { hash |= 1 }
             }
         }
-        return hash
+        var rgba = [UInt8](repeating: 0, count: side * side * 4)
+        let rgbValid = rgba.withUnsafeMutableBytes { buffer -> Bool in
+            guard let colorSpace = CGColorSpace(name: CGColorSpace.sRGB),
+                  let context = CGContext(data: buffer.baseAddress, width: side, height: side,
+                    bitsPerComponent: 8, bytesPerRow: side * 4, space: colorSpace,
+                    bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue) else { return false }
+            context.draw(cgImage, in: CGRect(x: 0, y: 0, width: CGFloat(side), height: CGFloat(side)))
+            return true
+        }
+        guard rgbValid else { return nil }
+        var detail = Data(capacity: DuplicateMatcher.detailBytes)
+        for i in stride(from: 0, to: rgba.count, by: 4) {
+            detail.append(rgba[i])
+            detail.append(rgba[i + 1])
+            detail.append(rgba[i + 2])
+        }
+        return (hash, detail)
     }
 }
 
@@ -133,22 +150,31 @@ actor LibraryScanner {
                 item.exact = old.exact
                 item.bytes = old.bytes
                 item.visual = old.visual
+                item.visualDetail = old.visualDetail
             }
             if item.exact == nil, let (digest, bytes) = try await Fingerprints.exact(asset, cloud: options.allowCloud) {
                 item.exact = digest
                 item.bytes = bytes
             }
-            if options.includeSimilar && !item.video && !item.live && item.visual == nil {
-                item.visual = autoreleasepool { Fingerprints.visual(asset, cloud: options.allowCloud) }
+            if options.includeSimilar && !item.video && !item.live &&
+                (item.visual == nil || item.visualDetail?.count != DuplicateMatcher.detailBytes) {
+                // Legacy cache contains the exact hash but not the new RGB signature.
+                item.visual = nil
+                item.visualDetail = nil
+                if let (hash, detail) = autoreleasepool(invoking: { Fingerprints.visual(asset, cloud: options.allowCloud) }) {
+                    item.visual = hash
+                    item.visualDetail = detail
+                }
             }
-            if item.exact == nil || (options.includeSimilar && !item.video && !item.live && item.visual == nil) {
+            if item.exact == nil || (options.includeSimilar && !item.video && !item.live &&
+                (item.visual == nil || item.visualDetail?.count != DuplicateMatcher.detailBytes)) {
                 state.unavailable += 1
             }
             cache[item.id] = item
             current.append(item)
             state.completed = index + 1
             if index % 10 == 0 || state.completed == state.total { await progress(state) }
-            if index % 100 == 0, let url = cacheURL, let data = try? JSONEncoder().encode(cache) {
+            if index % 1000 == 0, let url = cacheURL, let data = try? JSONEncoder().encode(cache) {
                 try? data.write(to: url, options: .atomic)
             }
         }

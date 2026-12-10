@@ -20,6 +20,37 @@ final class MatcherTests: XCTestCase {
         }
     }
 
+    func testIdenticalAndMinorColorChangesPassStrict() {
+        let original = Data(repeating: 100, count: DuplicateMatcher.detailBytes)
+        let compressed = Data(repeating: 102, count: DuplicateMatcher.detailBytes)
+        XCTAssertTrue(DuplicateMatcher.detailMatches(original, original, mode: .strict))
+        XCTAssertTrue(DuplicateMatcher.detailMatches(original, compressed, mode: .strict))
+    }
+
+    func testIdenticalBrightnessPatternsButDifferentColorsAreRejected() {
+        let red = Data((0..<(DuplicateMatcher.detailSide * DuplicateMatcher.detailSide)).flatMap { _ in [UInt8(180), 40, 40] })
+        let blue = Data((0..<(DuplicateMatcher.detailSide * DuplicateMatcher.detailSide)).flatMap { _ in [UInt8(40), 40, 180] })
+        for mode in Similarity.allCases {
+            XCTAssertFalse(DuplicateMatcher.detailMatches(red, blue, mode: mode))
+        }
+    }
+
+    func testLocalSubjectDifferenceFailsStrictEvenWithSmallGlobalAverage() {
+        let original = Data(repeating: 100, count: DuplicateMatcher.detailBytes)
+        var changed = original
+        for y in 8..<12 {
+            for x in 8..<12 {
+                let offset = (y * DuplicateMatcher.detailSide + x) * 3
+                for channel in 0..<3 { changed[offset + channel] = 180 }
+            }
+        }
+        XCTAssertFalse(DuplicateMatcher.detailMatches(original, changed, mode: .strict))
+    }
+
+    func testMissingDetailNeverMatches() {
+        XCTAssertFalse(DuplicateMatcher.detailMatches(Data(), Data(), mode: .strict))
+    }
+
     func testThresholdOrder() {
         XCTAssertLessThan(Similarity.strict.threshold, Similarity.normal.threshold)
         XCTAssertLessThan(Similarity.normal.threshold, Similarity.relaxed.threshold)

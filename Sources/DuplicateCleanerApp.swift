@@ -69,8 +69,8 @@ final class CleanerModel: ObservableObject {
 
     func cancel() { task?.cancel() }
 
-    func smartSelect(includeSimilar: Bool = false) {
-        selected = DuplicateMatcher.smartSelection(groups, includeSimilar: includeSimilar)
+    func smartSelect() {
+        selected = DuplicateMatcher.smartSelection(groups)
     }
 
     func toggle(_ item: MediaItem) {
@@ -118,7 +118,6 @@ final class CleanerModel: ObservableObject {
 struct ContentView: View {
     @StateObject private var model = CleanerModel()
     @State private var showDelete = false
-    @State private var showSimilarSelect = false
     @State private var filter = "All"
     @Environment(\.scenePhase) private var scenePhase
     private var visibleGroups: [DuplicateGroup] {
@@ -163,7 +162,7 @@ struct ContentView: View {
                             }
                         }
                         Toggle("Download iCloud originals", isOn: $model.options.allowCloud)
-                        Text("Exact photos and videos are matched by original resource hashes. Similar photos are suggestions, not proof of duplication.")
+                        Text("Exact photos and videos are matched by original resource hashes. Similar photos require both a hash and a spatial color match. Review them individually.")
                             .font(.footnote).foregroundStyle(.secondary)
                     }.disabled(model.scanning || model.deleting)
                     Section {
@@ -196,7 +195,7 @@ struct ContentView: View {
                                 ForEach(["All", "Exact", "Similar", "Videos"], id: \.self) { Text($0) }
                             }.pickerStyle(.segmented)
                             Button("Smart Select exact duplicates") { model.smartSelect() }
-                            Button("Select similar suggestions too") { showSimilarSelect = true }
+                            Text("Similar photos require individual selection after review.").font(.footnote).foregroundStyle(.secondary)
                             Button("Clear selection") { model.selected = [] }
                             Text("Favorites are never automatically selected. One preferred copy per group is always protected.")
                                 .font(.footnote).foregroundStyle(.secondary)
@@ -239,12 +238,6 @@ struct ContentView: View {
                 Button("Cancel", role: .cancel) {}
             } message: {
                 Text("Review your selection first. Photos will request system confirmation. Deleted items normally go to Recently Deleted and may sync across iCloud devices.")
-            }
-            .confirmationDialog("Include similar photos?", isPresented: $showSimilarSelect, titleVisibility: .visible) {
-                Button("Select exact and similar candidates") { model.smartSelect(includeSimilar: true) }
-                Button("Cancel", role: .cancel) {}
-            } message: {
-                Text("Different photos can look alike. Review every similar match before deleting.")
             }
             .alert("Duplicate Cleaner", isPresented: Binding(get: { model.message != nil }, set: { if !$0 { model.message = nil } })) {
                 Button("OK", role: .cancel) { model.message = nil }

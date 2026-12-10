@@ -7,8 +7,8 @@ enum Similarity: String, CaseIterable, Identifiable {
     var threshold: Int {
         switch self {
         case .strict: return 3
-        case .normal: return 6
-        case .relaxed: return 9
+        case .normal: return 5
+        case .relaxed: return 8
         }
     }
 }
@@ -32,6 +32,7 @@ struct MediaItem: Identifiable, Codable, Equatable {
     var exact: String?
     var bytes: Int64?
     var visual: UInt64?
+    var visualDetail: Data?
 
     init(asset: PHAsset) {
         id = asset.localIdentifier
@@ -88,9 +89,63 @@ enum DuplicateMatcher {
         (a ^ b).nonzeroBitCount
     }
 
-    static func smartSelection(_ groups: [DuplicateGroup], includeSimilar: Bool = false) -> Set<String> {
-        Set(groups.filter { $0.kind == .exact || includeSimilar }
+    static func smartSelection(_ groups: [DuplicateGroup]) -> Set<String> {
+        Set(groups.filter { $0.kind == .exact }
             .flatMap { $0.candidates }.filter { !$0.favorite }.map { $0.id })
+    }
+
+    // A hash hit is a candidate, never enough evidence on its own.
+    static let detailSide = 24
+    static let detailBytes = detailSide * detailSide * 3
+
+    static func detailMatches(_ a: Data, _ b: Data, mode: Similarity) -> Bool {
+        guard a.count == detailBytes, b.count == detailBytes else { return false }
+        let meanLimit: Double
+        let tileLimit: Double
+        let changedLimit: Double
+        switch mode {
+        case .strict: (meanLimit, tileLimit, changedLimit) = (3.0, 10.0, 0.025)
+        case .normal: (meanLimit, tileLimit, changedLimit) = (6.0, 18.0, 0.07)
+        case .relaxed: (meanLimit, tileLimit, changedLimit) = (11.0, 30.0, 0.15)
+        }
+        return a.withUnsafeBytes { (left: UnsafeRawBufferPointer) in
+            b.withUnsafeBytes { (right: UnsafeRawBufferPointer) in
+                let x = left.bindMemory(to: UInt8.self)
+                let y = right.bindMemory(to: UInt8.self)
+                var total = 0
+                var changed = 0
+                // Check small spatial regions as well as the global average.
+                // This catches different subjects on a nearly identical background.
+                for tileY in stride(from: 0, to: detailSide, by: 4) {
+                    for tileX in stride(from: 0, to: detailSide, by: 4) {
+                        var tile = 0
+                        for row in tileY..<(tileY + 4) {
+                            for col in tileX..<(tileX + 4) {
+                                let i = (row * detailSide + col) * 3
+                                let red = abs(Int(x[i]) - Int(y[i]))
+                                let green = abs(Int(x[i + 1]) - Int(y[i + 1]))
+                                let blue = abs(Int(x[i + 2]) - Int(y[i + 2]))
+                                tile += red + green + blue
+                                if max(red, max(green, blue)) > 24 { changed += 1 }
+                            }
+                        }
+                        if Double(tile) / 48.0 > tileLimit { return false }
+                        total += tile
+                    }
+                }
+                return Double(total) / Double(detailBytes) <= meanLimit &&
+                    Double(changed) / Double(detailSide * detailSide) <= changedLimit
+            }
+        }
+    }
+
+    static func visuallyMatches(_ a: MediaItem, _ b: MediaItem, mode: Similarity) -> Bool {
+        guard let ha = a.visual, let hb = b.visual,
+              let da = a.visualDetail, let db = b.visualDetail,
+              a.aspect > 0, b.aspect > 0,
+              abs(log(a.aspect / b.aspect)) <= 0.04,
+              distance(ha, hb) <= mode.threshold else { return false }
+        return detailMatches(da, db, mode: mode)
     }
 
     static func groups(_ items: [MediaItem], options: ScanOptions) throws -> [DuplicateGroup] {
@@ -111,7 +166,7 @@ enum DuplicateMatcher {
             // Index only still photos with successful local fingerprints.
             // Exact groups and similar groups are intentionally disjoint.
             let candidates = items.filter {
-                !used.contains($0.id) && !$0.video && !$0.live && $0.visual != nil
+                !used.contains($0.id) && !$0.video && !$0.live && $0.visual != nil && $0.visualDetail?.count == detailBytes
             }.sorted(by: MediaItem.preferred)
             let tree = HammingIndex()
             for (index, item) in candidates.enumerated() {
@@ -126,8 +181,14 @@ enum DuplicateMatcher {
                 for otherIndex in neighbors {
                     let other = candidates[otherIndex]
                     guard !used.contains(other.id),
-                          abs(log(anchor.aspect / other.aspect)) <= 0.08 else { continue }
-                    // Require a match with the keeper, not a transitive chain.
+                          visuallyMatches(anchor, other, mode: options.similarity) else { continue }
+                    // Every pair must pass, not just the keeper-to-candidate comparison.
+                    // Identical detail vectors need no repeated expensive comparison.
+                    guard group.dropFirst().allSatisfy({ member in
+                        if member.visual == anchor.visual && member.visualDetail == anchor.visualDetail && member.width == anchor.width && member.height == anchor.height { return true }
+                        return visuallyMatches(member, other, mode: options.similarity)
+                    }) else { continue }
+                    try Task.checkCancellation()
                     group.append(other)
                     used.insert(other.id)
                 }

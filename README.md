@@ -22,17 +22,17 @@ Select the DuplicateCleaner scheme. For a physical iPhone, choose your Apple dev
 2. Choose a similarity level. iCloud original downloads are off by default.
 3. Scan. Pause and cancel take effect between assets; the current original download/hash may finish first. Keep the app in the foreground.
 4. Smart Select selects exact duplicates only and never automatically selects favorites. Every group has a protected keeper.
-5. Open previews and review similar photos manually. Similar suggestions can be explicitly selected in bulk.
+5. Open previews and review similar photos manually. Similar suggestions must be selected individually after review.
 6. Review the selected count and estimated storage, then approve deletion and the iOS confirmation. Deleted assets normally go to Recently Deleted and iCloud Photos may sync the deletion to other devices.
 
 ## Implementation and limitations
 
 - SHA-256 streams every original PhotoKit resource, including paired Live Photo resources. Assets with a failed resource are not eligible for exact matching. This is a conservative exact match, not a guarantee that library albums, captions or edits are identical.
-- A 64-bit difference hash and aspect ratio check suggest similar still photos. BK-tree queries avoid a naive all-pairs comparison in typical libraries. Strict/Normal/Relaxed use Hamming thresholds 3/6/9. Visually different photos can match, particularly simple or low-detail images. Similar detection does not use Apple Vision yet.
+- A 64-bit difference hash and aspect ratio check shortlist candidates. A 24 × 24 spatial RGB signature verifies global differences, local 4 × 4 regions and the fraction of strongly changed pixels. Strict/Normal/Relaxed use Hamming thresholds 3/5/8 plus progressively wider RGB limits. Every pair in a similar group must pass. Similar results are still suggestions and false positives or missed duplicates remain possible. Similar detection does not use Apple Vision yet.
 - Videos support exact matching and frame previews only. Similar video detection and video playback previews are future work.
 - Groups are disjoint, and similar groups exclude all exact-group members. This protects keepers but can miss additional similar copies.
 - Keepers are ranked by favorite status, resolution, known original resource bytes and oldest creation date. Album membership and captions are not ranked.
-- Cache stores asset identifiers, fingerprints and metadata in the local Caches directory. Changed assets are fingerprinted again; items with missing modification dates are not reused. Interrupted scans reuse saved fingerprints on the next scan, but there is no background execution or exact scan-position restoration.
+- Cache stores asset identifiers, fingerprints and metadata in the local Caches directory. Version 0.2.0 reuses compatible cached exact hashes from 0.1.0 but regenerates missing color signatures. Changed assets are fingerprinted again; items with missing modification dates are not reused. Interrupted scans reuse saved fingerprints on the next scan, but there is no background execution or exact scan-position restoration.
 - Scanning streams resources sequentially to limit memory; a large library may take considerable time. No guarantees about estimated storage recovery, iCloud availability or processing speed.
 - A full scan is required after deletion. Changed/disappeared assets or keepers block deletion. Back up important photos and test against a small library before running on your primary collection.
 
